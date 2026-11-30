@@ -23,7 +23,7 @@ LIBRELP_REF="${1:-}"
 SCRATCH_FOLDER="${SYS_ROOT}/LIBRELP_BUILD_ROOT"
 LIBRELP_SRC_FOLDER="${SCRATCH_FOLDER}/librelp"
 LIBRELP_BUILD_FOLDER="${SCRATCH_FOLDER}/librelp-aws-lc"
-LIBRELP_PATCH_BUILD_FOLDER="${SRC_ROOT}/tests/ci/integration/librelp_patch"
+LIBRELP_PATCH_ROOT="${SRC_ROOT}/tests/ci/integration/librelp_patch"
 AWS_LC_BUILD_FOLDER="${SCRATCH_FOLDER}/aws-lc-build"
 AWS_LC_INSTALL_FOLDER="${SCRATCH_FOLDER}/aws-lc-install"
 
@@ -45,6 +45,23 @@ function librelp_patch_build() {
     patch -p1 --quiet -i "$patchfile"
   done
 }
+
+# Map librelp git ref to its patch subdirectory. Each supported ref needs its
+# own subdir under librelp_patch/ because patches drift as librelp evolves.
+function librelp_patch_folder_for_ref() {
+  case "$1" in
+    ""|main|master)
+      echo "${LIBRELP_PATCH_ROOT}/main" ;;
+    v1.13)
+      echo "${LIBRELP_PATCH_ROOT}/v1.13" ;;
+    *)
+      echo "ERROR: no patch directory configured for librelp ref '$1'" >&2
+      echo "Add one under ${LIBRELP_PATCH_ROOT}/ and update librelp_patch_folder_for_ref." >&2
+      return 1 ;;
+  esac
+}
+
+LIBRELP_PATCH_BUILD_FOLDER="$(librelp_patch_folder_for_ref "${LIBRELP_REF}")" || exit 1
 
 mkdir -p ${SCRATCH_FOLDER}
 rm -rf ${SCRATCH_FOLDER}/*

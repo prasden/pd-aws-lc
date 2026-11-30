@@ -137,6 +137,7 @@ class Harness:
         """Run one agent and save its transcript and session to out/, even if it fails or times out."""
         agent = create_harness(**{
             "model": _MODEL,
+            "effort": "high",
             "instructions": instructions,
             "builtin_tools": [],
             "builtin_plugins": [],
@@ -210,9 +211,10 @@ class Harness:
 
     @tool
     def run_integration(self) -> ReplayResult:
-        """Replay every failed CI job on a fresh copy of aws-lc with the current changes.
+        """Replay every failed CI job, and every required job for another version, on a fresh aws-lc with the changes.
 
-        Return whether all jobs passed, plus each job's exit code and logs.
+        Return whether all jobs passed, plus each job's exit code, the path of its full log, and the end of the log.
+        A failed job's log ends with the test harness logs, such as test-suite.log. Read the full log with run_command.
         """
         return self.sandbox.replay(self.sandbox.awslc.diff(self.sandbox.editable))
 

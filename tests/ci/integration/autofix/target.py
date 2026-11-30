@@ -6,6 +6,7 @@ import shlex
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
+import yaml
 from pydantic import BaseModel, Field
 
 from .git import Repo
@@ -13,6 +14,7 @@ from .git import Repo
 # Allow only characters that cannot break out of a shell word, because downstream tests can rewrite the report.
 ShellSafe = Annotated[str, Field(pattern=r"^[A-Za-z0-9._:-]*$")]
 _RUN_AS_USER = "./.github/actions/codebuild-docker-run/run-as-user.sh"
+_OMNIBUS = Path(".github/workflows/integration_omnibus.yml")
 
 
 class Environment(BaseModel, frozen=True):
@@ -79,6 +81,25 @@ class IntegrationTarget(BaseModel):
         runner_text = (awslc / self.runner).read_text()
         named = {folder.name for folder in (awslc / self.runner.parent).glob("*_patch") if folder.name in runner_text}
         return sorted(self.runner.parent / name for name in named | {f"{self.name}_patch"})
+
+    def required_siblings(self, awslc: Path) -> list[Self]:
+        """Return one target per other version of this integration that a required omnibus job runs.
+
+        Every version shares the runner and patch folders, so a fix for one version can break another.
+        For example, a librelp_patch fix for librelp main also has to pass the required librelp v1.13 job.
+        The siblings have no local repos, so their replays clone the downstream repo from the network.
+        """
+        omnibus = yaml.safe_load((awslc / _OMNIBUS).read_text())
+        siblings: dict[str, Self] = {}
+        for job in omnibus["jobs"]["integrations"]["strategy"]["matrix"]["include"]:
+            runner, *args = shlex.split(job["run"])
+            version = shlex.join(args)
+            if Path(runner) != self.runner or version == self.version or job.get("allow_failure"):
+                continue
+            sibling = siblings.setdefault(
+                version, type(self)(name=self.name, version=version, awslc=self.awslc, repos=[], environments=[]))
+            sibling.environments.append(Environment.model_validate({"job_id": 0, "env_vars": {}} | job))
+        return list(siblings.values())
 
     def on(self, arch: str) -> list[Environment]:
         return [env for env in self.environments if env.arch == arch]

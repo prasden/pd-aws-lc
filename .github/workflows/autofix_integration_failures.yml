@@ -8,6 +8,7 @@ on:
 permissions:
   contents: read
   actions: read
+  pull-requests: read
 
 env:
   WORK_DIR: ${{ github.workspace }}/autofix-work
@@ -37,12 +38,19 @@ jobs:
           path: autofix-reports
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
-      - name: Collect failing targets
+      - name: Collect failing targets that have no open autofix PR
         id: targets
         working-directory: tests/ci/integration
         env:
           AWSLC_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: echo "targets=$(python3 -m autofix recognize "$GITHUB_WORKSPACE/autofix-reports")" >> "$GITHUB_OUTPUT"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          targets=$(python3 -m autofix recognize "$GITHUB_WORKSPACE/autofix-reports")
+          open=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 1000 --json headRefName --jq 'map(.headRefName)')
+          has_pr='def has_pr: ("autofix/" + .name) as $branch | $open | any(. == $branch);'
+          jq -r --argjson open "$open" "$has_pr"'.[] | select(has_pr) | "::notice::autofix/\(.name) already has an open PR."' <<< "$targets"
+          echo "targets=$(jq -c --argjson open "$open" "$has_pr"'map(select(has_pr | not))' <<< "$targets")" >> "$GITHUB_OUTPUT"
       - name: Download each failing integration's logs
         env:
           GH_TOKEN: ${{ github.token }}

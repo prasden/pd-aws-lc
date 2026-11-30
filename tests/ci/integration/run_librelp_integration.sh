@@ -39,8 +39,13 @@ function librelp_run_tests() {
 }
 
 # TODO: Remove this when we make an upstream contribution.
+# librelp "main" needs its own patch under librelp_patch/main; release refs use the top-level patch.
 function librelp_patch_build() {
-  for patchfile in $(find -L "${LIBRELP_PATCH_BUILD_FOLDER}" -type f -name '*.patch'); do
+  local patch_folder="${LIBRELP_PATCH_BUILD_FOLDER}"
+  if [[ "${LIBRELP_REF}" == "main" ]]; then
+    patch_folder="${LIBRELP_PATCH_BUILD_FOLDER}/main"
+  fi
+  for patchfile in $(find -L "${patch_folder}" -maxdepth 1 -type f -name '*.patch'); do
     echo "Apply patch $patchfile..."
     patch -p1 --quiet -i "$patchfile"
   done

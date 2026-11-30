@@ -24,7 +24,7 @@ jobs:
         instance-size:small
     timeout-minutes: 15
     env:
-      BRANCH: autofix/${{ matrix.name }}
+      BRANCH: autofix-e2e/${{ matrix.name }}
       MESSAGE: Fix the ${{ matrix.name }} integration patch
       OUT: ${{ github.workspace }}/autofix-work/out
     steps:

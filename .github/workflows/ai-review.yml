@@ -1,0 +1,265 @@
+name: ai-review
+
+on:
+  pull_request_target:
+    types: [review_requested]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Number of the PR to review
+        required: true
+        type: number
+
+permissions: {}
+
+env:
+  REPO: ${{ github.repository }}
+  BOT: github-actions[bot]
+  AWS_REGION: ${{ vars.AI_REVIEW_REGION || 'us-west-2' }}
+
+jobs:
+  gate:
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || (vars.AI_REVIEWER != '' && (github.event.requested_reviewer.login == vars.AI_REVIEWER
+                                     || github.event.requested_team.slug == vars.AI_REVIEWER))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      pull-requests: read
+    outputs:
+      pr: ${{ steps.event.outputs.pr }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check that the user who asked has triage access or more
+        id: event
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          SENDER: ${{ github.event.sender.login }}
+        run: |
+          role=$(gh api "repos/$REPO/collaborators/$SENDER/permission" --jq .role_name 2>/dev/null || echo none)
+          case "$role" in
+            admin|maintain|write|triage) echo "pr=$PR_NUMBER" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::notice::Skipped: $SENDER has $role access, and the review needs triage access or more" ;;
+          esac
+
+  read:
+    needs: gate
+    if: needs.gate.outputs.pr != ''
+    runs-on: ubuntu-latest
+    environment: ai-review
+    timeout-minutes: 45
+    concurrency:
+      group: ai-review-read-${{ needs.gate.outputs.pr }}
+    permissions:
+      checks: read
+      contents: read
+      id-token: write
+      pull-requests: read
+    outputs:
+      run: ${{ steps.review.outputs.run }}
+      head: ${{ steps.context.outputs.head }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ needs.gate.outputs.pr }}
+    steps:
+      - name: Build PR_CONTEXT_JSON
+        id: context
+        run: |
+          skip() { echo "::notice::Skipped: $1"; exit 0; }
+          gh api "repos/$REPO/pulls/$PR" > pull.json
+          [[ $(jq -r .state pull.json) == open ]] || skip "PR #$PR is not open"
+          head=$(jq -r .head.sha pull.json)
+          gh api --paginate "repos/$REPO/commits/$head/check-runs?per_page=100" \
+            --jq '.check_runs[] | {name, conclusion}' | jq -s . > checks.json
+          pages() { gh api --paginate "repos/$REPO/$1" | jq -s 'add // []' > "$2"; }
+          pages "pulls/$PR/comments" inline.json
+          pages "issues/$PR/comments" issue.json
+          pages "pulls/$PR/reviews" reviews.json
+          gh api graphql --paginate -F owner="${REPO%/*}" -F name="${REPO#*/}" -F pr="$PR" -f query='
+            query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
+              repository(owner: $owner, name: $name) {
+                pullRequest(number: $pr) {
+                  reviewThreads(first: 100, after: $endCursor) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { id isResolved comments(first: 100) { nodes { databaseId } } }
+                  }
+                }
+              }
+            }' --jq '.data.repository.pullRequest.reviewThreads.nodes[]' | jq -s . > threads.json
+          jq -n --slurpfile pull pull.json --slurpfile checks checks.json --slurpfile inline inline.json \
+            --slurpfile issue issue.json --slurpfile reviews reviews.json --slurpfile threads threads.json \
+            --arg bot "$BOT" '
+            def shown: {author, body: (.body | gsub("\\n?<!-- acl-code-reviewer:[^\\n]*-->"; ""))};
+            (INDEX($inline[0][]; .id | tostring) | map_values({id, author: .user.login, body: (.body // ""), path, line})) as $by_id
+            | [$threads[0][] | {id, resolved: .isResolved, comments: [.comments.nodes[].databaseId | tostring | $by_id[.] | select(.)]}
+               | select(.comments | length > 0)] as $threads
+            | [$reviews[0][] | {author: .user.login, body: (.body // "")}] as $reviews
+            | {
+                pull: ($pull[0] | {number, title, body, base: {sha: .base.sha}, head: {sha: .head.sha}}),
+                check_runs: $checks[0],
+                threads: [$threads[] | {path: .comments[0].path, line: .comments[0].line, resolved, comments: [.comments[] | shown]}],
+                comments: [($issue[0][] | {author: .user.login, body: (.body // "")}), ($reviews[] | select(.author != $bot and .body != ""))
+                           | shown],
+                bot: {
+                  login: $bot,
+                  reviews: [$reviews[] | select(.author == $bot)],
+                  threads: [$threads[] | {id, resolved, first: .comments[0], answered: (.comments[-1].author == $bot)}
+                            | select(.first.author == $bot)]
+                }
+              }' > context.json
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        if: steps.context.outputs.head != ''
+        with:
+          role-to-assume: ${{ vars.AI_REVIEW_ROLE_ARN }}
+          role-session-name: ai-review-${{ github.run_id }}-${{ github.run_attempt }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Run the review in CodeBuild
+        id: review
+        if: steps.context.outputs.head != ''
+        env:
+          PROJECT: ${{ vars.AI_REVIEW_PROJECT || format('PrReview-{0}', github.event.repository.name) }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          jq -n --rawfile context context.json --arg run "$RUN_ID" \
+            '[{name: "PR_CONTEXT_JSON", value: $context, type: "PLAINTEXT"}, {name: "RUN_ID", value: $run, type: "PLAINTEXT"}]' \
+            > overrides.json
+          for attempt in 1 2 3 4 5; do
+            build=$(aws codebuild start-build --project-name "$PROJECT" \
+              --environment-variables-override file://overrides.json --query build.id --output text) && break
+            [[ $attempt == 5 ]] && { echo "::error::CodeBuild did not start the review"; exit 1; }
+            sleep 60
+          done
+          echo "::notice::CodeBuild run $build"
+          status=IN_PROGRESS
+          while [[ "$status" == IN_PROGRESS ]]; do
+            sleep 30
+            read -r status uri < <(aws codebuild batch-get-builds --ids "$build" --output text \
+              --query 'builds[0].[buildStatus, exportedEnvironmentVariables[?name==`REVIEW_URI`].value | [0]]' ||
+              echo IN_PROGRESS)
+          done
+          [[ "$status" == SUCCEEDED ]] || { echo "::error::The review build ended with $status"; exit 1; }
+          aws s3 cp --quiet "$uri" review.json
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        if: steps.review.outputs.run == 'true'
+        with:
+          name: ai-review
+          path: review.json
+          retention-days: 7
+
+  write:
+    needs: [gate, read]
+    if: needs.read.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    environment: ai-review
+    timeout-minutes: 10
+    concurrency:
+      group: ai-review-write-${{ needs.gate.outputs.pr }}
+    permissions:
+      pull-requests: write
+    env:
+      PR: ${{ needs.gate.outputs.pr }}
+      HEAD: ${{ needs.read.outputs.head }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ai-review
+
+      - name: Scan the agent output before it posts
+        run: |
+          python3 - <<'EOF'
+          import json, os, re, unicodedata
+
+          SECRETS = (
+              re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+              re.compile(r"aws_secret_access_key\s*=\s*\S+", re.I),
+              re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+              re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"),
+              re.compile(r"\b(?:Bearer|Authorization:)\s+[A-Za-z0-9._\-]{20,}"),
+              re.compile(r"bedrock-api-key-[A-Za-z0-9+/=_-]{20,}"),
+              re.compile(r"https?://\S*\.(?:amazon|a2z|aws\.dev|corp)\b\S*"),
+          )
+          INVISIBLE = {"Cc", "Cf", "Cn", "Zl", "Zp"}
+          URL = re.compile(r"https?://[^\s<>()\[\]]+|www\.[^\s<>()\[\]]+", re.I)
+          LINK_SYNTAX = re.compile(r"\]\(|^\s*\[[^\]]*\]:|<a\b|\bhref\b|\bsrc\s*=|&#", re.I | re.M)
+          MENTION = re.compile(r"(?<![\w@])@[A-Za-z0-9]")
+          IMAGE = re.compile(r"!\[|<img\b", re.I)
+          CODE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
+          STATE = re.compile(r"<!-- acl-code-reviewer:state \{[^\n<>@]*\} -->")
+          THREAD = re.compile(r"[A-Za-z0-9_=-]+")
+          MAX_CHARS, MAX_COMMENTS = 6000, 12
+
+          review = json.load(open("review.json"))
+          head = os.environ["HEAD"]
+          link = f"https://github.com/{os.environ['REPO']}/blob/{head}/"
+
+          def safe(text):
+              return (
+                  isinstance(text, str) and len(text) <= MAX_CHARS
+                  and not any(pattern.search(text) for pattern in SECRETS)
+                  and not any(unicodedata.category(c) in INVISIBLE and c not in "\t\n\r" for c in text)
+                  and all(url.startswith(link) and "/.." not in url and "%2e" not in url.lower() for url in URL.findall(text))
+                  and not LINK_SYNTAX.search(text)
+                  and not MENTION.search(CODE.sub("", text))
+                  and not IMAGE.search(text)
+              )
+
+          if review.get("head") != head:
+              raise SystemExit("review.json is for another head commit")
+          post = {"review": None, "replies": [], "resolve": []}
+          if found := review.get("review"):
+              summary = found.get("summary")
+              if not safe(summary):
+                  summary = "AI review ran. Its summary failed the output scan and is not shown."
+                  print("review: the summary fails the scan, so a fixed summary posts")
+              state = found.get("state")
+              body = f"{summary}\n{state}" if isinstance(state, str) and STATE.fullmatch(state) else summary
+              comments = [
+                  {"path": c["path"], "line": c["line"], "side": "RIGHT", "body": c["body"]}
+                  for c in found.get("comments", [])[:MAX_COMMENTS]
+                  if isinstance(c.get("path"), str) and isinstance(c.get("line"), int) and safe(c.get("body"))
+              ]
+              print(f"review: {len(comments)} of {len(found.get('comments', []))} comments pass the scan")
+              post["review"] = {"commit_id": head, "event": "COMMENT", "body": body, "comments": comments}
+          post["replies"] = [
+              {"comment_id": r["comment_id"], "body": r["body"]} for r in review.get("replies", [])
+              if isinstance(r.get("comment_id"), int) and safe(r.get("body"))
+          ]
+          print(f"replies: {len(post['replies'])} of {len(review.get('replies', []))} pass the scan")
+          post["resolve"] = [thread for thread in review.get("resolve", []) if THREAD.fullmatch(str(thread))]
+          json.dump(post, open("post.json", "w"))
+          EOF
+
+      - name: Answer thread replies, resolve fixed threads, post one COMMENT review, then clear the review request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AI_REVIEWER: ${{ vars.AI_REVIEWER }}
+        run: |
+          failed=0
+          post() { gh api "$@" > /dev/null || { echo "::warning::gh api $1 failed"; failed=1; }; }
+          for index in $(jq '.replies | keys[]' post.json); do
+            jq ".replies[$index] | {body}" post.json > reply.json
+            post "repos/$REPO/pulls/$PR/comments/$(jq ".replies[$index].comment_id" post.json)/replies" --input reply.json
+          done
+          for thread in $(jq -r '.resolve[]' post.json); do
+            post graphql -f id="$thread" \
+              -f query='mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id } } }'
+          done
+          if jq -e .review post.json > /dev/null; then
+            jq .review post.json > review-post.json
+            post "repos/$REPO/pulls/$PR/reviews" --input review-post.json
+          fi
+          if [[ -n "$AI_REVIEWER" ]]; then
+            for request in '{reviewers: [$r]}' '{reviewers: [], team_reviewers: [$r]}'; do
+              jq -n --arg r "$AI_REVIEWER" "$request" > request.json
+              gh api -X DELETE "repos/$REPO/pulls/$PR/requested_reviewers" --input request.json > /dev/null 2>&1 || true
+            done
+          fi
+          exit "$failed"

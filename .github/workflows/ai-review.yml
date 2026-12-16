@@ -9,6 +9,10 @@ on:
         description: Number of the PR to review
         required: true
         type: number
+      force:
+        description: Review again even when the patch-id matches the last review
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -119,16 +123,34 @@ jobs:
           role-session-name: ai-review-${{ github.run_id }}-${{ github.run_attempt }}
           aws-region: ${{ env.AWS_REGION }}
 
+      - name: Bundle the PR commits, because CodeBuild has no token to fetch a private repo
+        id: bundle
+        if: steps.context.outputs.head != '' && github.event.repository.private
+        env:
+          BUCKET: ${{ vars.AI_REVIEW_BUCKET }}
+        run: |
+          [[ -n "$BUCKET" ]] || { echo "::error::A private repo needs AI_REVIEW_BUCKET"; exit 1; }
+          git init -q --bare pr.git
+          git -C pr.git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch -q --no-tags \
+            "https://github.com/$REPO.git" "+$(jq -r .base.sha pull.json):refs/review/base" "+$(jq -r .head.sha pull.json):refs/review/head"
+          git -C pr.git bundle create -q ../pr.bundle refs/review/base refs/review/head
+          uri="s3://$BUCKET/sources/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.bundle"
+          aws s3 cp --quiet pr.bundle "$uri"
+          echo "uri=$uri" >> "$GITHUB_OUTPUT"
+
       - name: Run the review in CodeBuild
         id: review
         if: steps.context.outputs.head != ''
         env:
           PROJECT: ${{ vars.AI_REVIEW_PROJECT || format('PrReview-{0}', github.event.repository.name) }}
           RUN_ID: ${{ github.run_id }}
+          BUNDLE: ${{ steps.bundle.outputs.uri }}
+          FORCE: ${{ inputs.force || false }}
         run: |
-          jq -n --rawfile context context.json --arg run "$RUN_ID" \
-            '[{name: "PR_CONTEXT_JSON", value: $context, type: "PLAINTEXT"}, {name: "RUN_ID", value: $run, type: "PLAINTEXT"}]' \
-            > overrides.json
+          jq -n --rawfile context context.json --arg run "$RUN_ID" --arg bundle "$BUNDLE" --arg force "$FORCE" '
+            [{name: "PR_CONTEXT_JSON", value: $context}, {name: "RUN_ID", value: $run}, {name: "FORCE", value: $force}]
+            + if $bundle == "" then [] else [{name: "PR_BUNDLE_URI", value: $bundle}] end
+            | map(. + {type: "PLAINTEXT"})' > overrides.json
           for attempt in 1 2 3 4 5; do
             build=$(aws codebuild start-build --project-name "$PROJECT" \
               --environment-variables-override file://overrides.json --query build.id --output text) && break
@@ -194,7 +216,7 @@ jobs:
           CODE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
           STATE = re.compile(r"<!-- acl-code-reviewer:state \{[^\n<>@]*\} -->")
           THREAD = re.compile(r"[A-Za-z0-9_=-]+")
-          MAX_CHARS, MAX_COMMENTS = 6000, 12
+          MAX_CHARS = 6000
 
           review = json.load(open("review.json"))
           head = os.environ["HEAD"]
@@ -223,7 +245,7 @@ jobs:
               body = f"{summary}\n{state}" if isinstance(state, str) and STATE.fullmatch(state) else summary
               comments = [
                   {"path": c["path"], "line": c["line"], "side": "RIGHT", "body": c["body"]}
-                  for c in found.get("comments", [])[:MAX_COMMENTS]
+                  for c in found.get("comments", [])
                   if isinstance(c.get("path"), str) and isinstance(c.get("line"), int) and safe(c.get("body"))
               ]
               print(f"review: {len(comments)} of {len(found.get('comments', []))} comments pass the scan")

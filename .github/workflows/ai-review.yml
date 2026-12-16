@@ -245,6 +245,8 @@ jobs:
               body = f"{summary}\n{state}" if isinstance(state, str) and STATE.fullmatch(state) else summary
               comments = [
                   {"path": c["path"], "line": c["line"], "side": "RIGHT", "body": c["body"]}
+                  | ({"start_line": c["start_line"], "start_side": "RIGHT"}
+                     if isinstance(c.get("start_line"), int) and c["start_line"] < c["line"] else {})
                   for c in found.get("comments", [])
                   if isinstance(c.get("path"), str) and isinstance(c.get("line"), int) and safe(c.get("body"))
               ]
